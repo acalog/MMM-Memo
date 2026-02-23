@@ -14,6 +14,11 @@ const fs = require("fs");
 module.exports = NodeHelper.create({
 	
 	start: function() {
+		this.memoFilesByTitle = {};
+		this.memosByFile = {};
+		this.defaultMemoFilename = null;
+		this.memos = [];
+
 		this.expressApp.get('/AddMemo', (req, res) => {
 
 			var query = url.parse(req.url, true).query;
@@ -39,11 +44,17 @@ module.exports = NodeHelper.create({
 				res.send({"status": "failed", "error": "No 'level' given."});
 			}
 			else {
-				this.refreshMemosFromFile();
-				var new_item = {"memoTitle": memoTitle.toLowerCase(), "level": level, "item": item, "timestamp": new Date()};
+				memoTitle = memoTitle.toLowerCase();
+				var memoFilename = this.resolveMemoFilename(memoTitle);
+				if (memoFilename == null) {
+					res.send({"status": "failed", "error": "No memo file is configured for memoTitle '" + memoTitle + "'."});
+					return;
+				}
+				this.memoFilesByTitle[memoTitle] = memoFilename;
+				var new_item = {"memoTitle": memoTitle, "level": level, "item": item, "timestamp": new Date()};
 				res.send({"status": "success", "item": new_item});
-				this.sendSocketNotification("ADD", new_item);
-				this.storeMemos(new_item);
+				this.storeMemos(new_item, memoFilename);
+				this.sendSocketNotification("INIT", this.memos);
 			}
 		}),
 
@@ -63,10 +74,16 @@ module.exports = NodeHelper.create({
 				res.send({"status": "failed", "error": "No 'item' given."});
 			}
 			else {
-				this.refreshMemosFromFile();
-				var old_item = {"memoTitle": memoTitle.toLowerCase(), "item": item};
+				memoTitle = memoTitle.toLowerCase();
+				var memoFilename = this.resolveMemoFilename(memoTitle);
+				if (memoFilename == null) {
+					res.send({"status": "failed", "error": "No memo file is configured for memoTitle '" + memoTitle + "'."});
+					return;
+				}
+				this.memoFilesByTitle[memoTitle] = memoFilename;
+				var old_item = {"memoTitle": memoTitle, "item": item};
 				res.send({"status": "success", "payload": old_item});
-			    this.removeMemos(old_item);
+			    this.removeMemos(old_item, memoFilename);
 				this.sendSocketNotification("INIT", this.memos);
 			}
 		});
@@ -87,10 +104,16 @@ module.exports = NodeHelper.create({
 				res.send({"status": "failed", "error": "No 'item' given."});
 			}
 			else {
-				this.refreshMemosFromFile();
-				var display_item = {"memoTitle": memoTitle.toLowerCase(), "item": item};
+				memoTitle = memoTitle.toLowerCase();
+				var memoFilename = this.resolveMemoFilename(memoTitle);
+				if (memoFilename == null) {
+					res.send({"status": "failed", "error": "No memo file is configured for memoTitle '" + memoTitle + "'."});
+					return;
+				}
+				this.memoFilesByTitle[memoTitle] = memoFilename;
+				var display_item = {"memoTitle": memoTitle, "item": item};
 				res.send({"status": "success", "payload": display_item});
-			    this.displayMemos(display_item);
+			    this.displayMemos(display_item, memoFilename);
 			}
 		});
 
@@ -139,46 +162,57 @@ module.exports = NodeHelper.create({
 		    this.memoTitle = payload.memoTitle.toLowerCase();
 			this.memoMaxItems = payload.memoMaxItems;
 			this.memoFilename = payload.memoFilename;
-			console.log("MMM-Memo using memo file: '" + this.memoFilename + "'");
-			this.loadMemos();
+			this.memoFilesByTitle[this.memoTitle] = this.memoFilename;
+			if (this.defaultMemoFilename == null) this.defaultMemoFilename = this.memoFilename;
+			console.log("MMM-Memo memoTitle '" + this.memoTitle + "' using memo file: '" + this.memoFilename + "'");
+			this.loadMemos(this.memoTitle);
 		}
 	},
 
-	storeMemos: function(item){
-		this.memos.push(item);
-		this.writeMemosToFile();
+	storeMemos: function(item, memoFilename){
+		this.refreshMemosFromFile(memoFilename);
+		this.memosByFile[memoFilename].push(item);
+		this.writeMemosToFile(memoFilename);
+		this.memos = this.mergeMemoFiles();
 	},
 
 
-	loadMemos: function(){
-		this.refreshMemosFromFile();
+	loadMemos: function(memoTitle){
+		var memoFilename = this.resolveMemoFilename(memoTitle);
+		this.refreshMemosFromFile(memoFilename);
 		this.sendSocketNotification("INIT", this.memos);
     	},
 
-    removeMemos: function(old_item){
+    removeMemos: function(old_item, memoFilename){
+		this.refreshMemosFromFile(memoFilename);
+		var memos = this.memosByFile[memoFilename];
 
         var j = 0;
-        for (var i = this.memos.length - 1; i >= 0; i--) {
-            if (this.memos[i].memoTitle.toLowerCase() == old_item.memoTitle.toLowerCase()) {
-                if (old_item.item == 'ALL') this.memos.splice(i, 1);
+        for (var i = memos.length - 1; i >= 0; i--) {
+            if (memos[i].memoTitle.toLowerCase() == old_item.memoTitle.toLowerCase()) {
+                if (old_item.item == 'ALL') memos.splice(i, 1);
                 else {
                     j = j+1;
-                    if (j == old_item.item) this.memos.splice(i, 1);
+                    if (j == old_item.item) memos.splice(i, 1);
                 }
             }
         }
 
         if (j == 0) console.log("The memoTitle '"+old_item.memoTitle.toLowerCase()+"' doesn't exist");
-        this.writeMemosToFile();
+        this.memosByFile[memoFilename] = memos;
+        this.writeMemosToFile(memoFilename);
+		this.memos = this.mergeMemoFiles();
     },
 
-    displayMemos: function(item){
+    displayMemos: function(item, memoFilename){
+		this.refreshMemosFromFile(memoFilename);
+		var memos = this.memosByFile[memoFilename];
 
         // Create a temporary array to deal with expected memos
 	    var tempMemos = [];
-	    for (var i = 0; i < this.memos.length ; i++ ) {
-	        if (this.memos[i].memoTitle.toLowerCase() == item.memoTitle.toLowerCase()) {
-	            tempMemos.push(this.memos[i]);
+	    for (var i = 0; i < memos.length ; i++ ) {
+	        if (memos[i].memoTitle.toLowerCase() == item.memoTitle.toLowerCase()) {
+	            tempMemos.push(memos[i]);
 	        }
 	    }
 
@@ -200,6 +234,7 @@ module.exports = NodeHelper.create({
     },
 
 	fileExists: function(path){
+		if (typeof path !== "string" || path.trim().length === 0) return false;
 		try {
 			return fs.statSync(path).isFile();
 		} catch(e) {
@@ -207,26 +242,53 @@ module.exports = NodeHelper.create({
 		}
 	},
 
-	refreshMemosFromFile: function() {
-		if (!this.fileExists(this.memoFilename)) {
-			this.memos = [];
+	resolveMemoFilename: function(memoTitle){
+		if (memoTitle != null && Object.prototype.hasOwnProperty.call(this.memoFilesByTitle, memoTitle)) {
+			return this.memoFilesByTitle[memoTitle];
+		}
+		if (this.defaultMemoFilename != null) return this.defaultMemoFilename;
+		if (typeof this.memoFilename === "string" && this.memoFilename.trim().length > 0) return this.memoFilename;
+		return null;
+	},
+
+	refreshMemosFromFile: function(memoFilename) {
+		if (memoFilename == null) {
+			this.memos = this.mergeMemoFiles();
+			return;
+		}
+
+		if (!this.fileExists(memoFilename)) {
+			this.memosByFile[memoFilename] = [];
+			this.memos = this.mergeMemoFiles();
 			return;
 		}
 
 		try {
-			var content = JSON.parse(fs.readFileSync(this.memoFilename, 'utf8'));
-			this.memos = Array.isArray(content.memos) ? content.memos : [];
+			var content = JSON.parse(fs.readFileSync(memoFilename, 'utf8'));
+			this.memosByFile[memoFilename] = Array.isArray(content.memos) ? content.memos : [];
 		} catch (e) {
-			console.log("Unable to parse memo file '" + this.memoFilename + "': " + e.message);
-			this.memos = [];
+			console.log("Unable to parse memo file '" + memoFilename + "': " + e.message);
+			this.memosByFile[memoFilename] = [];
 		}
+
+		this.memos = this.mergeMemoFiles();
 	},
 
-	writeMemosToFile: function() {
+	mergeMemoFiles: function() {
+		var mergedMemos = [];
+		for (var memoFilename in this.memosByFile) {
+			if (Object.prototype.hasOwnProperty.call(this.memosByFile, memoFilename)) {
+				mergedMemos = mergedMemos.concat(this.memosByFile[memoFilename]);
+			}
+		}
+		return mergedMemos;
+	},
+
+	writeMemosToFile: function(memoFilename) {
 		try {
-			fs.writeFileSync(this.memoFilename, JSON.stringify({"memos": this.memos}), 'utf8');
+			fs.writeFileSync(memoFilename, JSON.stringify({"memos": this.memosByFile[memoFilename]}), 'utf8');
 		} catch (e) {
-			console.log("Unable to write memo file '" + this.memoFilename + "': " + e.message);
+			console.log("Unable to write memo file '" + memoFilename + "': " + e.message);
 		}
 	}
 	
